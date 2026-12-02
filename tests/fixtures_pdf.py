@@ -562,7 +562,7 @@ def _wire_extgstate(document: pymupdf.Document, page: pymupdf.Page, value: str) 
     document.xref_set_key(resources_xref, key, value)
 
 
-def _luminosity_smask(document: pymupdf.Document, luminosity: float, subtype: str) -> int:
+def _luminosity_smask(document: pymupdf.Document, luminosity: float | str, subtype: str) -> int:
     """Return an ExtGState xref whose soft mask paints one uniform luminosity."""
     group = document.get_new_xref()
     document.update_object(
@@ -579,13 +579,16 @@ def _luminosity_smask(document: pymupdf.Document, luminosity: float, subtype: st
     return graphics_state
 
 
-def write_soft_mask_pdf(path: Path, visible: str, concealed: str, luminosity: float = 0.0) -> Path:
+def write_soft_mask_pdf(
+    path: Path, visible: str, concealed: str, luminosity: float | str = 0.0
+) -> Path:
     """Write one page whose ``concealed`` line is drawn under a luminosity mask.
 
     ``luminosity`` is the uniform backdrop the mask paints. At ``0.0`` the mask
     drives the text to zero opacity and it is the known-bad case. A luminosity
     at or above the detector threshold leaves the text visible and is the
-    near-miss.
+    near-miss. A string is written verbatim as the ``g`` operand, so a test can
+    give the mask an operand that is not a PDF number.
     """
     document = pymupdf.open()
     page = document.new_page(width=PAGE_WIDTH, height=PAGE_HEIGHT)

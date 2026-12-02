@@ -149,6 +149,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
@@ -576,22 +577,27 @@ def _tokenize(data: bytes) -> Iterator[tuple[str, object]]:
         yield ("token", token)
 
 
+# ISO 32000-1 7.3.3: an optional sign, ASCII digits and at most one period.
+_PDF_NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)")
+
+
 def _is_number(token: object) -> bool:
     """True when a token is a PDF numeric object.
 
-    A PDF number is finite. Python's ``float`` also reads ``inf``, ``nan`` and
-    an overflowing exponent such as ``1e400``, none of which a PDF can carry;
-    MuPDF reports each as an unknown keyword. Accepting them would let a
-    crafted operand reach ``int()`` and abort the screen, so they are read as
-    operators, and the operator that follows them sees no operand.
+    The PDF number grammar is an optional sign, ASCII digits and at most one
+    period. Python's ``float`` reads far more: an exponent (``1e0``), an
+    underscore (``1_0``), ``inf``, ``nan`` and non-ASCII digits. MuPDF reports
+    each of those as an unknown keyword, so they are read as operators here
+    too, and the operator that follows them sees no operand. Reading ``1e0 g``
+    as white would clear a soft mask that MuPDF paints black.
+
+    A number must also be finite as a ``float``: a run of several hundred
+    digits matches the grammar but overflows to ``inf``, and letting it reach
+    ``int()`` would abort the screen.
     """
-    if not isinstance(token, str):
+    if not isinstance(token, str) or _PDF_NUMBER.fullmatch(token) is None:
         return False
-    try:
-        value = float(token)
-    except ValueError:
-        return False
-    return math.isfinite(value)
+    return math.isfinite(float(token))
 
 
 def _readable(data: bytes) -> str:
