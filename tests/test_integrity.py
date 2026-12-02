@@ -782,6 +782,65 @@ def test_an_out_of_range_render_mode_operand_is_ignored(tmp_path: Path) -> None:
 NON_FINITE_OPERANDS = [b"inf", b"-inf", b"nan", b"1e400"]
 
 
+PDF_NUMBERS = ["1", "-1", ".5", "-.5", "5.", "+3", "0.25", "0", "-0.0", "123.456"]
+# Python's float() reads each of these; the PDF number grammar (ISO 32000-1
+# 7.3.3) allows none: no exponent, underscore, inf, nan, non-ASCII digit,
+# second period, doubled sign or whitespace. The last is a grammar match that
+# overflows a float.
+NOT_PDF_NUMBERS = [
+    "1e0",
+    "1E0",
+    "1.5e-1",
+    "1_0",
+    "inf",
+    "-inf",
+    "nan",
+    "Infinity",
+    "١",
+    "1٠",
+    "１",
+    "1.2.3",
+    "+-1",
+    "1 ",
+    " 1",
+    "",
+    "+",
+    ".",
+    "9" * 400,
+]
+
+
+@pytest.mark.parametrize("token", PDF_NUMBERS)
+def test_a_pdf_number_is_read_as_a_number(token: str) -> None:
+    assert integrity._is_number(token) is True
+
+
+@pytest.mark.parametrize("token", NOT_PDF_NUMBERS, ids=ascii)
+def test_a_token_outside_the_pdf_number_grammar_is_not_a_number(token: str) -> None:
+    """``float()`` leniency once let ``1e0`` and ``1_0`` pass as operands MuPDF rejects."""
+    assert integrity._is_number(token) is False
+
+
+@pytest.mark.parametrize("operand", ["1e0", "1_0"])
+def test_a_mask_fill_outside_the_number_grammar_does_not_clear_the_mask(
+    tmp_path: Path, operand: str
+) -> None:
+    """``1e0 g`` in a soft-mask group is an unknown keyword to MuPDF, not white.
+
+    MuPDF skips the operand, so the group fills with the default black and the
+    masked line is not painted. The scan once read ``1e0`` as 1.0, called the
+    mask white, and passed the page clean. A ``1 g`` control stays clean.
+    """
+    hidden = write_soft_mask_pdf(tmp_path / "exp.pdf", "Visible line.", "Masked line.", operand)
+    control = write_soft_mask_pdf(tmp_path / "one.pdf", "Visible line.", "Masked line.", "1")
+
+    report = check_text_layer(hidden)
+
+    assert report.detectors == [integrity.DETECTOR_SOFT_MASK_HIDDEN]
+    assert any("Masked line." in span.text for span in report.hidden_spans)
+    assert check_text_layer(control).clean is True
+
+
 @pytest.mark.parametrize("operand", NON_FINITE_OPERANDS, ids=lambda o: o.decode())
 def test_a_non_finite_render_mode_operand_does_not_abort_the_screen(
     tmp_path: Path, operand: bytes
