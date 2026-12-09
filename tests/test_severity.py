@@ -879,3 +879,57 @@ def test_vertex_endpoint_classifier_does_not_falsely_match_prompt_rubric() -> No
 
     assert result.severity is Severity.LOW
     assert result.status == "classified"
+
+
+@pytest.mark.parametrize(
+    "completion",
+    [
+        "not HIGH, it is LOW",
+        "LOW risk overall, but I'd rate it MEDIUM",
+        "Output:\nHigh or medium",
+    ],
+)
+def test_parse_severity_token_refuses_text_naming_two_levels(completion: str) -> None:
+    """Free text that names two different levels is not a confident rating."""
+    with pytest.raises(ValueError, match="Ambiguous severity tokens"):
+        severity_module._parse_severity_token(completion)
+
+
+@pytest.mark.parametrize(
+    ("completion", "expected"),
+    [
+        ("HIGH", Severity.HIGH),
+        ("HIGH. HIGH", Severity.HIGH),
+        ("High ... HIGH", Severity.HIGH),
+        ("Severity: medium", Severity.MEDIUM),
+        ('{"severity": "LOW"}', Severity.LOW),
+        ('{"severity": "LOW", "rationale": "not high"}', Severity.LOW),
+    ],
+)
+def test_parse_severity_token_keeps_single_level_and_json_results(
+    completion: str, expected: Severity
+) -> None:
+    """One distinct level, repeated or not, still parses; a JSON field still wins."""
+    assert severity_module._parse_severity_token(completion) is expected
+
+
+def test_vertex_endpoint_classifier_falls_back_on_an_ambiguous_completion() -> None:
+    """An ambiguous completion is recorded as UNCLASSIFIED, not as its first word."""
+    mock_session = MagicMock()
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"predictions": ["Output:\nnot HIGH, it is LOW"]}
+    mock_session.post.return_value = mock_response
+
+    from specguard.severity import VertexEndpointSeverityClassifier
+
+    classifier = VertexEndpointSeverityClassifier(
+        endpoint_resource_name="mg-endpoint-123",
+        endpoint_dns="custom.vertexai.goog",
+        session=mock_session,
+    )
+    result = classifier.classify("Discrepancy", "Spec quote", "Cut quote")
+
+    assert result.severity is Severity.UNCLASSIFIED
+    assert result.status == "fallback"
+    assert "Ambiguous severity tokens (high, low)" in (result.reason or "")

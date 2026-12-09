@@ -254,7 +254,11 @@ class GemmaSeverityClassifier:
 
 
 def _parse_severity_token(raw_output: Any, prompt: str | None = None) -> Severity:
-    """Strictly parse a severity token (LOW, MEDIUM, HIGH) from endpoint completion only."""
+    """Strictly parse a severity token (LOW, MEDIUM, HIGH) from endpoint completion only.
+
+    A JSON "severity" field wins. Otherwise the free text must name exactly one
+    distinct level; text naming two or more levels raises ValueError.
+    """
     import re
 
     if isinstance(raw_output, dict):
@@ -280,10 +284,15 @@ def _parse_severity_token(raw_output: Any, prompt: str | None = None) -> Severit
     )
     if json_match:
         return Severity(json_match.group(1).lower())
-    word_match = re.search(r"\b(HIGH|MEDIUM|LOW)\b", text, re.IGNORECASE)
-    if word_match:
-        return Severity(word_match.group(1).lower())
+    words = {w.lower() for w in re.findall(r"\b(HIGH|MEDIUM|LOW)\b", text, re.IGNORECASE)}
     preview = str(raw_output)[:100]
+    if len(words) == 1:
+        return Severity(words.pop())
+    if words:
+        # "not HIGH, it is LOW" names two levels; picking the first one would
+        # record a confident rating the completion did not give.
+        found = ", ".join(sorted(words))
+        raise ValueError(f"Ambiguous severity tokens ({found}) found in: {preview}")
     raise ValueError(f"No valid severity token (LOW, MEDIUM, HIGH) found in: {preview}")
 
 
