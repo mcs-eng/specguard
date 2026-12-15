@@ -118,6 +118,47 @@ def test_a_quote_that_cuts_a_number_fails_and_says_why(capsys, spec_pdf: Path) -
     assert "inside a word or number" in result["detail"]
 
 
+#: The dashes the fixture font carries through text extraction. The others
+#: extract as U+0000 from these fixtures, so they are covered in test_gate.py.
+FONT_ROUND_TRIP_DASHES = [
+    "-",
+    "\u2010",
+    "\u2011",
+    "\u2012",
+    "\u2013",
+    "\u2014",
+    "\u2015",
+    "\u2e17",
+    "\u2e1a",
+    "\u2e3a",
+    "\u2e3b",
+    "\u2e40",
+]
+
+
+@pytest.mark.parametrize("dash", FONT_ROUND_TRIP_DASHES, ids=lambda dash: f"U+{ord(dash):04X}")
+def test_a_quote_that_drops_a_dash_sign_or_range_start_fails(
+    capsys, tmp_path: Path, dash: str
+) -> None:
+    """``5 C`` against ``-5 C`` and ``5 in`` against ``3-5 in``, for each dash."""
+    from specguard.gate import extract_page_text
+
+    pdf = write_pdf(tmp_path / "dash.pdf", [[f"Range 3{dash}5 in", f"Temp {dash}5 C"]])
+    assert dash in extract_page_text(pdf, 1)
+
+    for quote in ["5 C", "5 in", "Range 3"]:
+        code, output = run(capsys, "--pdf", str(pdf), "--page", "1", "--quote", quote)
+        assert code == 1, quote
+        result = output["results"][0]
+        assert result["status"] == "fail", quote
+        assert result["reason"] == "quote_not_found_on_cited_page", quote
+
+    for quote in [f"Temp {dash}5 C", f"Range 3{dash}5 in", f"{dash}5 C"]:
+        code, output = run(capsys, "--pdf", str(pdf), "--page", "1", "--quote", quote)
+        assert code == 0, quote
+        assert output["results"][0]["status"] == "pass", quote
+
+
 def test_an_image_only_page_fails_and_says_it_has_no_text(capsys, tmp_path: Path) -> None:
     pdf = write_image_only_pdf(tmp_path / "scan.pdf")
     code, output = run(capsys, "--pdf", str(pdf), "--page", "1", "--quote", "anything")

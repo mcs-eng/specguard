@@ -21,7 +21,9 @@ VERIFICATION CONTRACT
    on token boundaries: the match may not begin or end in the middle of a word
    or a number. A digit at the edge of the quote may not sit against a
    character that binds to a number either, so a claim quoting ``5 A`` cannot
-   ride on the page text ``0.5 A``. An edge character that binds to a number,
+   ride on the page text ``0.5 A``. Every dash (Unicode category Pd) and the
+   minus sign bind to a number as the hyphen does, so ``5 C`` cannot ride on
+   ``–5 C`` and ``5 in`` cannot ride on ``3–5 in``. An edge character that binds to a number,
    with a digit on the quote side and a digit on the page side, sits inside a
    number too, so a claim quoting ``pressure is 5.`` cannot ride on the page
    text ``pressure is 5.5 psi``. There is no fuzzy matching, no edit
@@ -51,10 +53,23 @@ SOFT_HYPHEN = "\u00ad"
 _SOFT_HYPHEN_WORD_JOIN = re.compile(r"(?<=[^\W\d_])" + SOFT_HYPHEN + r"\s*(?=[^\W\d_])")
 _WHITESPACE_RUN = re.compile(r"\s+")
 
+#: Every character in Unicode category Pd (dash punctuation; 26 characters in
+#: Unicode 15.0, the database of Python 3.12). NFKC folds U+2011 to U+2010,
+#: U+FE31 and U+FE58 to U+2014, U+FE32 to U+2013, and U+FE63 and U+FF0D to
+#: ``-``; each result is also in this list, so the rule holds before and after
+#: normalization.
+_DASHES = (
+    "\u002d\u058a\u05be\u1400\u1806\u2010\u2011\u2012\u2013\u2014\u2015\u2e17\u2e1a"
+    "\u2e3a\u2e3b\u2e40\u2e5d\u301c\u3030\u30a0\ufe31\ufe32\ufe58\ufe63\uff0d\U00010ead"
+)
+
 #: Characters that bind to a digit and so must not sit against a quote edge
 #: that is itself a digit. Without these, the page text ``0.5 A`` would satisfy
-#: a claim quoting ``5 A``, and ``-5 kPa`` would satisfy ``5 kPa``.
-_NUMBER_BINDING = frozenset(".,-+/±⁄−")
+#: a claim quoting ``5 A``, and ``-5 kPa`` would satisfy ``5 kPa``. Every dash
+#: binds exactly as the ASCII hyphen does, so ``3–5 in`` (en dash) does not
+#: satisfy ``5 in`` and ``–5 C`` does not satisfy ``5 C``. The minus sign
+#: U+2212 binds too; NFKC turns a superscript or subscript minus into it.
+_NUMBER_BINDING = frozenset(".,+/±⁄−" + _DASHES)
 
 
 class VerificationResult(BaseModel):

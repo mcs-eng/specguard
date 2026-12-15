@@ -8,6 +8,8 @@ rejection reason it demands.
 from __future__ import annotations
 
 import hashlib
+import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -282,6 +284,117 @@ def test_match_may_not_start_against_a_unicode_minus() -> None:
         )
         is False
     )
+
+
+#: Every character in Unicode category Pd (dash punctuation), read from the
+#: running interpreter's Unicode database, plus the minus sign. The rule under
+#: test: each of them binds a number to its neighbour exactly as ``-`` does.
+UNICODE_DASHES = sorted(
+    {chr(code) for code in range(sys.maxunicode + 1) if unicodedata.category(chr(code)) == "Pd"}
+    | {"\u2212"}
+)
+
+#: The number-binding set before every dash was added, for the replay test.
+ASCII_ERA_NUMBER_BINDING = frozenset(".,-+/\u00b1\u2044\u2212")
+
+
+def test_every_unicode_dash_binds_to_a_number_before_and_after_normalization() -> None:
+    """The set holds each Pd character and whatever NFKC turns that character into.
+
+    NFKC runs before the boundary test, so a dash it folds (U+2011 to U+2010,
+    U+FE58 to U+2014, U+FF0D to ``-``) must land on a member as well.
+    """
+    from specguard.gate import _NUMBER_BINDING
+
+    assert len(UNICODE_DASHES) >= 27
+    for dash in UNICODE_DASHES:
+        assert dash in _NUMBER_BINDING, f"U+{ord(dash):04X}"
+        assert normalize(dash) in _NUMBER_BINDING, f"U+{ord(dash):04X}"
+    assert ASCII_ERA_NUMBER_BINDING <= _NUMBER_BINDING
+
+
+@pytest.mark.parametrize("dash", UNICODE_DASHES, ids=lambda dash: f"U+{ord(dash):04X}")
+def test_a_unicode_dash_binds_as_a_sign_and_as_a_range(dash: str) -> None:
+    """``5 C`` may not ride on ``-5 C`` or ``3-5 C`` written with any dash."""
+    from specguard.gate import contains_on_boundaries
+
+    sign_page = normalize(f"Supply air temp {dash}5 C minimum")
+    range_page = normalize(f"Slab depth 3{dash}5 in at the pit")
+    assert contains_on_boundaries(sign_page, normalize("5 C minimum")) is False
+    assert contains_on_boundaries(range_page, normalize("5 in at the pit")) is False
+    assert contains_on_boundaries(range_page, normalize("Slab depth 3")) is False
+    assert contains_on_boundaries(range_page, normalize(f"{dash}5 in at the pit")) is False
+    assert contains_on_boundaries(range_page, normalize(f"Slab depth 3{dash}")) is False
+    # A quote that carries the dash and the whole number still verifies.
+    assert contains_on_boundaries(sign_page, normalize(f"temp {dash}5 C minimum")) is True
+    assert contains_on_boundaries(sign_page, normalize(f"{dash}5 C")) is True
+    assert contains_on_boundaries(range_page, normalize(f"3{dash}5 in")) is True
+
+
+@pytest.mark.parametrize("dash", UNICODE_DASHES, ids=lambda dash: f"U+{ord(dash):04X}")
+def test_a_unicode_dash_leaves_a_hyphenated_word_as_it_was(dash: str) -> None:
+    """Only a digit edge binds: ``rated`` still verifies against ``fire-rated``."""
+    from specguard.gate import contains_on_boundaries
+
+    page = normalize(f"Doors shall be fire{dash}rated for 90 minutes")
+    assert contains_on_boundaries(page, normalize("rated for 90 minutes")) is True
+    assert contains_on_boundaries(page, normalize("Doors shall be fire")) is True
+    assert contains_on_boundaries(page, normalize(f"fire{dash}rated")) is True
+
+
+@pytest.mark.parametrize("dash", UNICODE_DASHES, ids=lambda dash: f"U+{ord(dash):04X}")
+def test_a_unicode_dash_gives_the_ascii_hyphen_verdict_for_every_quote(dash: str) -> None:
+    """Every substring of these pages gets the same verdict with ``-`` and with ``dash``."""
+    from specguard.gate import contains_on_boundaries
+
+    pages = [
+        "Temp -5 C; range 3-5 in; AHU-1 unit; NEMA Type 1-general; fire-rated 2-hour",
+        "-10 to -2 kPa, 12-24 VDC, Model X-200-B, 4-wire",
+    ]
+    for page in pages:
+        dashed_page = normalize(page.replace("-", dash))
+        ascii_page = normalize(page)
+        for start in range(len(page)):
+            for end in range(start + 1, min(len(page), start + 14) + 1):
+                quote = page[start:end]
+                if not quote.strip():
+                    continue
+                expected = contains_on_boundaries(ascii_page, normalize(quote))
+                got = contains_on_boundaries(dashed_page, normalize(quote.replace("-", dash)))
+                assert got is expected, (page, quote)
+
+
+def test_adding_the_dashes_never_accepts_a_quote_the_old_set_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replay random numeric text through the old set and the new one.
+
+    Membership in the set is the only thing the boundary test asks of it, and
+    the new set contains the old one, so a verdict may only go from accepted to
+    refused. This checks that on seeded random pages, and that the sample does
+    reach a quote the old set accepted and the new one refuses.
+    """
+    import random
+
+    from specguard import gate
+
+    new_binding = gate._NUMBER_BINDING
+    alphabet = list("0123456789 .,+/") + ["a", "C", "in"] + UNICODE_DASHES
+    rng = random.Random(20261215)
+    tightened = 0
+    for _ in range(300):
+        page = normalize("".join(rng.choice(alphabet) for _ in range(rng.randint(4, 24))))
+        for _ in range(20):
+            start = rng.randrange(len(page) + 1)
+            end = rng.randrange(start, len(page) + 1)
+            quote = page[start:end]
+            monkeypatch.setattr(gate, "_NUMBER_BINDING", ASCII_ERA_NUMBER_BINDING)
+            old = gate.contains_on_boundaries(page, quote)
+            monkeypatch.setattr(gate, "_NUMBER_BINDING", new_binding)
+            new = gate.contains_on_boundaries(page, quote)
+            assert old or not new, (page, quote)
+            tightened += old and not new
+    assert tightened > 0
 
 
 def test_whole_numbers_still_verify(tmp_path: Path) -> None:
