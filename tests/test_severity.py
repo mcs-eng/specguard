@@ -933,3 +933,102 @@ def test_vertex_endpoint_classifier_falls_back_on_an_ambiguous_completion() -> N
     assert result.severity is Severity.UNCLASSIFIED
     assert result.status == "fallback"
     assert "Ambiguous severity tokens (high, low)" in (result.reason or "")
+
+
+@pytest.mark.parametrize(
+    "completion",
+    [
+        "This is not HIGH.",
+        "not low",
+        "no HIGH severity applies",
+        "NOT HIGH",
+        "Not High",
+        "It isn't HIGH",
+        "It isn’t HIGH",
+        "This doesn’t rise to MEDIUM.",
+        "This would not be classified as HIGH",
+        "never LOW",
+        "a non-HIGH issue",
+        "It cannot be rated MEDIUM",
+        "without HIGH impact",
+        "Output:\nnot HIGH",
+        '{"severity": "not HIGH"}',
+        "HIGH. That said, it is not HIGH",
+    ],
+)
+def test_parse_severity_token_refuses_a_negated_single_level(completion: str) -> None:
+    """A negator up to four words before the only level named is not a rating."""
+    with pytest.raises(ValueError, match="Negated severity token"):
+        severity_module._parse_severity_token(completion)
+
+
+@pytest.mark.parametrize(
+    "completion",
+    [
+        # Lexical rule, fail closed: "not only X but Y" affirms X, but it is refused.
+        "not only HIGH but critical",
+        # A semicolon or comma does not end the sentence, so "no" still governs.
+        "no issues; severity LOW",
+        "No, HIGH",
+    ],
+)
+def test_parse_severity_token_refusal_is_lexical_and_fails_closed(completion: str) -> None:
+    """Pinned: these fall back to UNCLASSIFIED, never to a wrong level."""
+    with pytest.raises(ValueError, match="Negated severity token"):
+        severity_module._parse_severity_token(completion)
+
+
+@pytest.mark.parametrize(
+    ("completion", "expected"),
+    [
+        ("Severity: HIGH. This is not a drill.", Severity.HIGH),
+        ("No issues. Severity LOW", Severity.LOW),
+        ("No issues!\nLOW", Severity.LOW),
+        ("Nothing about this is not serious in any way: HIGH", Severity.HIGH),
+        ("high", Severity.HIGH),
+        ("Notable: HIGH", Severity.HIGH),
+        ("Known issue, rated low", Severity.LOW),
+        ("Non-compliant voltage rating: HIGH", Severity.HIGH),
+        ("Non-conforming termination, rated LOW", Severity.LOW),
+        ('{"severity": "HIGH", "rationale": "not low"}', Severity.HIGH),
+    ],
+)
+def test_parse_severity_token_keeps_a_level_no_negator_governs(
+    completion: str, expected: Severity
+) -> None:
+    """A negator after the level, in an earlier sentence, or five words back does not apply.
+
+    ``non`` negates only the word right after it, so ``Non-compliant`` leaves a later level alone.
+    """
+    assert severity_module._parse_severity_token(completion) is expected
+
+
+@pytest.mark.parametrize("completion", ["HIGH, not low", "not HIGH, it is LOW"])
+def test_parse_severity_token_keeps_two_levels_ambiguous_when_one_is_negated(
+    completion: str,
+) -> None:
+    """Two levels stay the two-level refusal, whatever negates them."""
+    with pytest.raises(ValueError, match="Ambiguous severity tokens"):
+        severity_module._parse_severity_token(completion)
+
+
+def test_vertex_endpoint_classifier_falls_back_on_a_negated_completion() -> None:
+    """``This is not HIGH.`` is recorded as UNCLASSIFIED, not as HIGH."""
+    mock_session = MagicMock()
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"predictions": ["Output:\nThis is not HIGH."]}
+    mock_session.post.return_value = mock_response
+
+    from specguard.severity import VertexEndpointSeverityClassifier
+
+    classifier = VertexEndpointSeverityClassifier(
+        endpoint_resource_name="mg-endpoint-123",
+        endpoint_dns="custom.vertexai.goog",
+        session=mock_session,
+    )
+    result = classifier.classify("Discrepancy", "Spec quote", "Cut quote")
+
+    assert result.severity is Severity.UNCLASSIFIED
+    assert result.status == "fallback"
+    assert "Negated severity token (high)" in (result.reason or "")

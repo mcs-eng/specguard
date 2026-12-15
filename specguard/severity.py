@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -253,14 +254,57 @@ class GemmaSeverityClassifier:
             )
 
 
+#: Words that negate a severity level named shortly after them. Matched whole
+#: and case-insensitively, after a curly apostrophe is read as ``'``; every word
+#: ending in ``n't`` (isn't, doesn't, won't, ...) is a negator as well.
+_SEVERITY_NEGATORS = frozenset({"not", "no", "never", "nor", "neither", "without", "cannot"})
+
+#: A prefix that negates only the word right after it: ``non-HIGH`` is negated,
+#: while ``Non-compliant voltage rating: HIGH`` is not.
+_SEVERITY_ADJACENT_NEGATOR = "non"
+
+#: How many words before a level a negator still governs it.
+_SEVERITY_NEGATION_WINDOW = 4
+
+#: A sentence ends at one of these; a negator in an earlier sentence does not count.
+_SENTENCE_END = re.compile(r"[.!?\n]")
+_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*")
+
+
+def _is_negator(word: str) -> bool:
+    word = word.lower()
+    return word in _SEVERITY_NEGATORS or word.endswith("n't")
+
+
+def _negated_level(text: str) -> str | None:
+    """Return the first level word a negator governs, or None.
+
+    A negator governs a level when it is one of the
+    ``_SEVERITY_NEGATION_WINDOW`` words just before the level, in the same
+    sentence; ``non`` governs only when it is the word just before the level.
+    The rule is lexical, so ``not only HIGH`` counts as negated: the caller
+    then records UNCLASSIFIED, never a different level.
+    """
+    text = text.replace("\u2019", "'")
+    for level in re.finditer(r"\b(HIGH|MEDIUM|LOW)\b", text, re.IGNORECASE):
+        before = text[: level.start()]
+        sentence_ends = list(_SENTENCE_END.finditer(before))
+        sentence = before[sentence_ends[-1].end() :] if sentence_ends else before
+        window = _WORD.findall(sentence)[-_SEVERITY_NEGATION_WINDOW:]
+        if any(_is_negator(word) for word in window) or (
+            window and window[-1].lower() == _SEVERITY_ADJACENT_NEGATOR
+        ):
+            return level.group(1).lower()
+    return None
+
+
 def _parse_severity_token(raw_output: Any, prompt: str | None = None) -> Severity:
     """Strictly parse a severity token (LOW, MEDIUM, HIGH) from endpoint completion only.
 
     A JSON "severity" field wins. Otherwise the free text must name exactly one
-    distinct level; text naming two or more levels raises ValueError.
+    distinct level; text naming two or more levels raises ValueError, and so
+    does a single level that a negator governs (see :func:`_negated_level`).
     """
-    import re
-
     if isinstance(raw_output, dict):
         text = str(
             raw_output.get("generated_text")
@@ -287,6 +331,10 @@ def _parse_severity_token(raw_output: Any, prompt: str | None = None) -> Severit
     words = {w.lower() for w in re.findall(r"\b(HIGH|MEDIUM|LOW)\b", text, re.IGNORECASE)}
     preview = str(raw_output)[:100]
     if len(words) == 1:
+        negated = _negated_level(text)
+        if negated is not None:
+            # "This is not HIGH." names one level and denies it.
+            raise ValueError(f"Negated severity token ({negated}) found in: {preview}")
         return Severity(words.pop())
     if words:
         # "not HIGH, it is LOW" names two levels; picking the first one would
