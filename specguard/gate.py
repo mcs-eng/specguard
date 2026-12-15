@@ -26,8 +26,27 @@ VERIFICATION CONTRACT
    ``–5 C`` and ``5 in`` cannot ride on ``3–5 in``. An edge character that binds to a number,
    with a digit on the quote side and a digit on the page side, sits inside a
    number too, so a claim quoting ``pressure is 5.`` cannot ride on the page
-   text ``pressure is 5.5 psi``. There is no fuzzy matching, no edit
-   distance, and no cross-page search.
+   text ``pressure is 5.5 psi``. A quote that starts with a number (a digit,
+   or one or two marks such as a sign, a dash, or a decimal point and then a
+   digit, or a sign or dash and one space before those) may start only at the
+   start of the page, right after ``(``, ``[``, or ``{``, or right after a
+   space. Anything else before it on the page, such as a digit, a decimal or
+   thousands separator, a sign, a dash, a letter, or a glyph the extractor
+   could not map, is part of the same number or word, so ``.5 C`` cannot ride
+   on ``–.5 C``, ``-5 C`` cannot ride on ``-10–-5 C``, and ``500 lb`` cannot
+   ride on ``12'500 lb``. The space does not count when it only separates the
+   number from its own sign or range dash: a spaced range is one range, so
+   ``5 in`` cannot ride on ``3 – 5 in``, ``–5 in`` cannot ride on
+   ``3 –5 in``, and ``5 C`` cannot ride on ``Temp - 5 C``; the quote must
+   start at the range's first number or at the sign. The end of a quote that
+   ends with a number is the mirror: the page may continue only with the end
+   of the page, ``)``, ``]``, or ``}``, a space, or sentence punctuation
+   (``.`` ``,`` ``;`` ``:`` ``!`` ``?``) that no digit follows, and the space
+   does not count when a sign or range dash and a number follow it, so
+   ``Range 3`` cannot ride on ``Range 3 –5 in``. A quote that ends on a digit
+   still may not stop right before a decimal point or comma, as above. These
+   rules only add refusals to the ones before them. There is no fuzzy
+   matching, no edit distance, and no cross-page search.
 4. A miss is a rejection, always. Every rejection carries a machine-readable
    reason: ``page_out_of_range`` or ``quote_not_found_on_cited_page``.
 
@@ -70,6 +89,41 @@ _DASHES = (
 #: satisfy ``5 in`` and ``–5 C`` does not satisfy ``5 C``. The minus sign
 #: U+2212 binds too; NFKC turns a superscript or subscript minus into it.
 _NUMBER_BINDING = frozenset(".,+/±⁄−" + _DASHES)
+
+#: A sign or a dash: a character that can stand directly before a number as
+#: its sign or as the dash of a range. It is used only to read the shape of a
+#: quote's edge and of the page beside it; what may sit against a numeric edge
+#: is the allowlist below, not this set.
+_SIGNS = frozenset("+±∓−\u02d7\u2796" + _DASHES)
+_SIGN_CLASS = "".join(re.escape(sign) for sign in sorted(_SIGNS))
+
+#: A quote starts with a number when it opens with a digit; with one or two
+#: punctuation or symbol characters and then a digit (``.5``, ``-5``, ``-.5``,
+#: ``/5``, ``(5``); or with a sign or dash and one space before either of those
+#: (``- 5``).
+_NUMERIC_HEAD = re.compile(rf"(?:[{_SIGN_CLASS}] )?[^\w\s]{{0,2}}\d")
+
+#: A quote ends with a number when it closes with a digit; with a digit and
+#: then one or two punctuation or symbol characters (``5.``, ``5%``, ``3-``);
+#: or with a digit, one space, and a sign or dash (``3 -``).
+_NUMERIC_TAIL = re.compile(rf"\d(?:[^\w\s]{{0,2}}| [{_SIGN_CLASS}])\Z")
+
+#: Besides a space and the start of the page, the only characters a numeric
+#: quote start may follow.
+_OPENING_BRACKETS = frozenset("([{")
+
+#: Besides a space and the end of the page, the only characters a numeric
+#: quote end may precede without condition.
+_CLOSING_BRACKETS = frozenset(")]}")
+
+#: Sentence punctuation a numeric quote end may precede when no digit follows
+#: it. The token rule above still refuses a quote that ends on a digit right
+#: before ``.`` or ``,``.
+_SENTENCE_PUNCTUATION = frozenset(".,;:!?")
+
+#: The page continues with a number: the shape of ``_NUMERIC_HEAD`` without its
+#: leading sign, after an optional space.
+_NUMBER_FOLLOWS = re.compile(r" ?[^\w\s]{0,2}\d")
 
 
 class VerificationResult(BaseModel):
@@ -132,7 +186,63 @@ def _sits_on_token_boundaries(haystack: str, needle: str, start: int) -> bool:
         return False
     if end < len(haystack) and _cuts_a_token(needle[-1], needle[-2:-1], haystack[end]):
         return False
+    if _NUMERIC_HEAD.match(needle) and not _numeric_start_is_allowed(haystack, needle, start):
+        return False
+    if _NUMERIC_TAIL.search(needle) and not _numeric_end_is_allowed(haystack, needle, end):
+        return False
     return True
+
+
+def _numeric_start_is_allowed(haystack: str, needle: str, start: int) -> bool:
+    """True if a quote that starts with a number may start at ``start``.
+
+    It may start at the start of the page, right after an opening bracket, or
+    right after a space. Any other character before it is part of the same
+    number or word: a digit, a decimal or thousands separator, a sign, a dash,
+    a letter, or a glyph the extractor could not map. The space does not count
+    when it only separates the number from its own sign or range dash: the
+    page ``- 5`` or ``3 - 5`` before a quote of ``5``, and the page ``3 -5``
+    before a quote of ``-5``. A spaced range is one range, so a quote must
+    start at its first number.
+    """
+    if start == 0:
+        return True
+    before = haystack[start - 1]
+    if before in _OPENING_BRACKETS:
+        return True
+    if not before.isspace():
+        return False
+    if start < 2:
+        return True
+    two_back = haystack[start - 2]
+    if needle[0] in _SIGNS:
+        return not (two_back.isdigit() or two_back in _SIGNS)
+    return two_back not in _SIGNS
+
+
+def _numeric_end_is_allowed(haystack: str, needle: str, end: int) -> bool:
+    """True if a quote that ends with a number may end at ``end``.
+
+    The mirror of :func:`_numeric_start_is_allowed`. The page may continue
+    with its end, a closing bracket, a space, or sentence punctuation that no
+    digit follows. Anything else continues the number or word. The space does
+    not count when a sign or range dash and then a number follow it
+    (``3`` before ``- 5`` or ``-5``), or when the quote ends on a sign or dash
+    and a number follows the space (``3 -`` before ``5``).
+    """
+    if end == len(haystack):
+        return True
+    after = haystack[end]
+    if after in _CLOSING_BRACKETS:
+        return True
+    if after in _SENTENCE_PUNCTUATION:
+        return not haystack[end + 1 : end + 2].isdigit()
+    if not after.isspace():
+        return False
+    rest = haystack[end + 1 :]
+    if needle[-1] in _SIGNS:
+        return _NUMBER_FOLLOWS.match(rest) is None
+    return not (rest[:1] in _SIGNS and _NUMBER_FOLLOWS.match(rest[1:]) is not None)
 
 
 def find_on_boundaries(haystack: str, needle: str) -> int:

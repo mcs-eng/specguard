@@ -364,15 +364,34 @@ def test_a_unicode_dash_gives_the_ascii_hyphen_verdict_for_every_quote(dash: str
                 assert got is expected, (page, quote)
 
 
+def _token_rule_accepts(page: str, quote: str) -> bool:
+    """The match rule as it stood before the numeric edge rule: the token rule alone."""
+    from specguard import gate
+
+    if not quote:
+        return False
+    start = page.find(quote)
+    while start != -1:
+        end = start + len(quote)
+        if not (start > 0 and gate._cuts_a_token(quote[0], quote[1:2], page[start - 1])) and not (
+            end < len(page) and gate._cuts_a_token(quote[-1], quote[-2:-1], page[end])
+        ):
+            return True
+        start = page.find(quote, start + 1)
+    return False
+
+
 def test_adding_the_dashes_never_accepts_a_quote_the_old_set_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Replay random numeric text through the old set and the new one.
 
-    Membership in the set is the only thing the boundary test asks of it, and
+    Membership in the set is the only thing the token rule asks of it, and
     the new set contains the old one, so a verdict may only go from accepted to
     refused. This checks that on seeded random pages, and that the sample does
-    reach a quote the old set accepted and the new one refuses.
+    reach a quote the old set accepted and the new one refuses. It asks the
+    token rule alone, because the numeric edge rule that runs after it now
+    refuses most of these quotes on its own.
     """
     import random
 
@@ -389,9 +408,9 @@ def test_adding_the_dashes_never_accepts_a_quote_the_old_set_refused(
             end = rng.randrange(start, len(page) + 1)
             quote = page[start:end]
             monkeypatch.setattr(gate, "_NUMBER_BINDING", ASCII_ERA_NUMBER_BINDING)
-            old = gate.contains_on_boundaries(page, quote)
+            old = _token_rule_accepts(page, quote)
             monkeypatch.setattr(gate, "_NUMBER_BINDING", new_binding)
-            new = gate.contains_on_boundaries(page, quote)
+            new = _token_rule_accepts(page, quote)
             assert old or not new, (page, quote)
             tightened += old and not new
     assert tightened > 0
@@ -425,6 +444,115 @@ def test_boundary_rule_checks_every_occurrence() -> None:
 
     assert contains_on_boundaries("x208 and 208 volts", "208") is True
     assert contains_on_boundaries("x208 and y208", "208") is False
+
+
+#: Page text, then a quote that starts or ends inside the page's number: it
+#: drops a sign, a decimal point, the start or end of a range, or a separator.
+NUMBER_EDGE_CUTS = [
+    ("Temp \u2013.5 C", ".5 C"),
+    ("Range -10\u2013-5 C", "-5 C"),
+    ("Range .3\u2013.5 in", ".5 in"),
+    ("Range 3 \u20135 in", "\u20135 in"),
+    ("Load 12'500 lb", "500 lb"),
+    ("Load 12\u066c500 lb", "500 lb"),
+    ("Load 12\u2019500 lb", "500 lb"),
+    ("Value 0\u066b5 A", "5 A"),
+    ("Value 0\u00b75 A", "5 A"),
+    ("Range 3 \u2013 5 in", "5 in"),
+    ("Range 3\u2013 5 in", "5 in"),
+    ("Range 3 \u2013 5 in", "\u2013 5 in"),
+    ("Range -10 \u2013 -5 C", "-5 C"),
+    ("Temp - 5 C", "5 C"),
+    ("Range 3 \u20135 in", "Range 3"),
+    ("Range 3 \u2013 5 in", "Range 3"),
+    ("Range 3 \u2013 5 in", "Range 3 \u2013"),
+    ("Range 3//5 in", "/5 in"),
+    ("Range 3--5 in", "-5 in"),
+    ("Unit AHU-1 serves", "-1 serves"),
+    ("Ratio 1:5 max", "5 max"),
+    ("Ratio 1:5 max", "Ratio 1"),
+    ("Tolerance 5%-10% max", "Tolerance 5%"),
+    ("Rated \u22645 A", "5 A"),
+    ("Temp \u22135 C", "5 C"),
+    ("Temp \u27965 C", "5 C"),
+    ("Temp \u02d75 C", "5 C"),
+    ("Temp \ufffd5 C", "5 C"),
+    ("Temp \x005 C", "5 C"),
+]
+
+
+@pytest.mark.parametrize(("page", "quote"), NUMBER_EDGE_CUTS)
+def test_a_quote_may_not_start_or_end_inside_a_number(page: str, quote: str) -> None:
+    """A numeric quote edge may sit only against a space, a bracket, or the page edge.
+
+    The earlier rule refused a punctuation edge only when the page character
+    beside it was a digit, so ``.5 C`` rode on ``Temp -.5 C`` and ``-5 C`` on
+    the range ``-10--5 C``. The rule is now an allowlist: anything on the page
+    that is not a space, a bracket, sentence punctuation after the number, or
+    the page edge is part of the same number or word.
+    """
+    from specguard.gate import contains_on_boundaries
+
+    assert contains_on_boundaries(normalize(page), normalize(quote)) is False
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("Temp \u2013.5 C", "\u2013.5 C"),
+        ("Range -10\u2013-5 C", "-10\u2013-5 C"),
+        ("Range .3\u2013.5 in", ".3\u2013.5 in"),
+        ("Range 3 \u20135 in", "3 \u20135 in"),
+        ("Range 3 \u2013 5 in", "Range 3 \u2013 5 in"),
+        ("Load 12'500 lb", "12'500 lb"),
+        ("Temp - 5 C", "- 5 C"),
+        ("Breakers - 20 A minimum", "- 20 A minimum"),
+        ("Section 3 - General", "Section 3"),
+        ("Section 3 - General", "3 - General"),
+        ("Values 3, -5, 7", "-5, 7"),
+        ("Supply (5 A) only", "5 A"),
+        ("Supply (5 A) only", "(5 A)"),
+        ("Pages 1-3: portfolio", "1-3"),
+        ("Set to 5; then stop", "Set to 5"),
+        ("Rated 5 A", "5 A"),
+        ("5 A rated", "5 A"),
+    ],
+)
+def test_a_quote_that_keeps_the_whole_number_still_verifies(page: str, quote: str) -> None:
+    """The allowlist leaves a quote that carries its whole number, sign, and range."""
+    from specguard.gate import contains_on_boundaries
+
+    assert contains_on_boundaries(normalize(page), normalize(quote)) is True
+
+
+def test_the_numeric_edge_rule_only_adds_refusals() -> None:
+    """A quote the token rule alone refuses stays refused.
+
+    The numeric edge rule runs after the token rule and can only say no, so on
+    seeded random pages every accepted quote is also accepted by the token rule
+    alone, and the sample reaches quotes only the numeric rule refuses.
+    """
+    import random
+
+    from specguard import gate
+
+    alphabet = list("0123456789 .,'/:;%()a") + ["C", "in", "\u066c", "\u00b7", "\ufffd"]
+    alphabet += UNICODE_DASHES + ["+", "\u00b1", "\u2213"]
+    rng = random.Random(20261215)
+    tightened = 0
+    for _ in range(400):
+        page = normalize("".join(rng.choice(alphabet) for _ in range(rng.randint(4, 24))))
+        for _ in range(20):
+            start = rng.randrange(len(page) + 1)
+            end = rng.randrange(start, len(page) + 1)
+            quote = page[start:end]
+            if not quote:
+                continue
+            new = gate.contains_on_boundaries(page, quote)
+            old = _token_rule_accepts(page, quote)
+            assert old or not new, (page, quote)
+            tightened += old and not new
+    assert tightened > 0
 
 
 def test_extract_page_text_reads_the_cited_page(spec_pdf: Path) -> None:
