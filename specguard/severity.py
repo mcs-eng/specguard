@@ -254,56 +254,89 @@ class GemmaSeverityClassifier:
             )
 
 
-#: Words that negate a severity level named shortly after them. Matched whole
-#: and case-insensitively, after a curly apostrophe is read as ``'``; every word
-#: ending in ``n't`` (isn't, doesn't, won't, ...) is a negator as well.
-_SEVERITY_NEGATORS = frozenset({"not", "no", "never", "nor", "neither", "without", "cannot"})
+#: The three levels, matched whole and in any case.
+_LEVEL_WORD = re.compile(r"\b(HIGH|MEDIUM|LOW)\b", re.IGNORECASE)
 
-#: A prefix that negates only the word right after it: ``non-HIGH`` is negated,
-#: while ``Non-compliant voltage rating: HIGH`` is not.
-_SEVERITY_ADJACENT_NEGATOR = "non"
+#: The answer shapes a free-text completion may take, each matched against the
+#: whole completion once the fixed wrappers are removed. The prompt asks for
+#: exactly one token, so the shapes are that token and two spellings of it
+#: that the recorded test completions use; nothing else is read as a rating.
+_ANSWER_SHAPES = (
+    # ``HIGH``, ``high``, ``High.``
+    re.compile(r"(?P<level>HIGH|MEDIUM|LOW)\.?", re.IGNORECASE),
+    # ``Severity: medium``
+    re.compile(r"Severity\s*:\s*(?P<level>HIGH|MEDIUM|LOW)\.?", re.IGNORECASE),
+    # The same level repeated with only dots, commas, or whitespace between:
+    # ``HIGH. HIGH``, ``High ... HIGH``. The back-reference ignores case.
+    re.compile(r"(?P<level>HIGH|MEDIUM|LOW)(?:[\s.,\u2026]+(?P=level))+\.?", re.IGNORECASE),
+)
 
-#: How many words before a level a negator still governs it.
-_SEVERITY_NEGATION_WINDOW = 4
+#: A JSON answer may sit inside one Markdown code fence.
+_CODE_FENCE = re.compile(r"```(?:json)?\s*(?P<body>.*?)\s*```", re.IGNORECASE | re.DOTALL)
 
-#: A sentence ends at one of these; a negator in an earlier sentence does not count.
-_SENTENCE_END = re.compile(r"[.!?\n]")
-_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*")
+#: The severity key and its level written out literally, with no escapes.
+_JSON_SEVERITY_LITERAL = re.compile(r'"severity"\s*:\s*"(?:HIGH|MEDIUM|LOW)"', re.IGNORECASE)
 
-
-def _is_negator(word: str) -> bool:
-    word = word.lower()
-    return word in _SEVERITY_NEGATORS or word.endswith("n't")
+#: The keys a JSON answer may carry: the fields of :class:`SeverityClassification`.
+_JSON_ANSWER_KEYS = frozenset({"severity", "rationale"})
 
 
-def _negated_level(text: str) -> str | None:
-    """Return the first level word a negator governs, or None.
+def _refuse_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key in JSON answer")
+    return dict(pairs)
 
-    A negator governs a level when it is one of the
-    ``_SEVERITY_NEGATION_WINDOW`` words just before the level, in the same
-    sentence; ``non`` governs only when it is the word just before the level.
-    The rule is lexical, so ``not only HIGH`` counts as negated: the caller
-    then records UNCLASSIFIED, never a different level.
+
+def _json_answer_level(text: str) -> str | None:
+    """Return the level of a JSON answer, or None when ``text`` is not one.
+
+    A JSON answer is the whole completion, optionally inside one code fence: an
+    object with a ``severity`` key whose value is exactly one level, at most one
+    other key, ``rationale``, holding a string, no repeated key, the key and
+    its level written without escapes, and the word ``severity`` nowhere else
+    in the text. The rationale is free text and is not read for a level.
     """
-    text = text.replace("\u2019", "'")
-    for level in re.finditer(r"\b(HIGH|MEDIUM|LOW)\b", text, re.IGNORECASE):
-        before = text[: level.start()]
-        sentence_ends = list(_SENTENCE_END.finditer(before))
-        sentence = before[sentence_ends[-1].end() :] if sentence_ends else before
-        window = _WORD.findall(sentence)[-_SEVERITY_NEGATION_WINDOW:]
-        if any(_is_negator(word) for word in window) or (
-            window and window[-1].lower() == _SEVERITY_ADJACENT_NEGATOR
-        ):
-            return level.group(1).lower()
-    return None
+    fenced = _CODE_FENCE.fullmatch(text)
+    body = fenced.group("body") if fenced else text
+    if not body.startswith("{") or text.lower().count("severity") != 1:
+        return None
+    if _JSON_SEVERITY_LITERAL.search(body) is None:
+        return None
+    try:
+        data = json.loads(body, object_pairs_hook=_refuse_duplicate_keys)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not set(data) <= _JSON_ANSWER_KEYS:
+        return None
+    level = data.get("severity")
+    rationale = data.get("rationale", "")
+    if not isinstance(level, str) or not isinstance(rationale, str):
+        return None
+    if not re.fullmatch(r"HIGH|MEDIUM|LOW", level, re.IGNORECASE):
+        return None
+    return level.lower()
 
 
 def _parse_severity_token(raw_output: Any, prompt: str | None = None) -> Severity:
-    """Strictly parse a severity token (LOW, MEDIUM, HIGH) from endpoint completion only.
+    """Parse a severity level from an endpoint completion, by exact shape only.
 
-    A JSON "severity" field wins. Otherwise the free text must name exactly one
-    distinct level; text naming two or more levels raises ValueError, and so
-    does a single level that a negator governs (see :func:`_negated_level`).
+    The fixed wrappers come off first: an echoed prompt, everything up to the
+    last ``Output:``, and surrounding whitespace. What remains is a rating only
+    if it IS one level in one of these shapes, matched against the whole text:
+
+    - the bare level in any case, with an optional final period (``HIGH``);
+    - ``Severity:`` and the level (``Severity: medium``);
+    - the same level repeated with only dots, commas, or whitespace between
+      (``HIGH. HIGH``);
+    - a JSON object, optionally in a code fence, whose ``severity`` value is
+      one level, with at most a string ``rationale`` beside it (see
+      :func:`_json_answer_level`).
+
+    Anything else raises ValueError, and the caller records UNCLASSIFIED: a
+    sentence that names a level (``This is not HIGH.``, ``HIGH severity does
+    not apply.``) is not a rating, whatever its words say. The error names
+    the levels it saw so a fallback reason stays readable.
     """
     if isinstance(raw_output, dict):
         text = str(
@@ -323,24 +356,27 @@ def _parse_severity_token(raw_output: Any, prompt: str | None = None) -> Severit
 
     text = text.strip()
 
-    json_match = re.search(
-        r'["\']severity["\']\s*:\s*["\']?(HIGH|MEDIUM|LOW)["\']?', text, re.IGNORECASE
-    )
-    if json_match:
-        return Severity(json_match.group(1).lower())
-    words = {w.lower() for w in re.findall(r"\b(HIGH|MEDIUM|LOW)\b", text, re.IGNORECASE)}
+    json_level = _json_answer_level(text)
+    if json_level is not None:
+        return Severity(json_level)
+    for shape in _ANSWER_SHAPES:
+        answer = shape.fullmatch(text)
+        if answer is not None:
+            return Severity(answer.group("level").lower())
+
+    words = {word.lower() for word in _LEVEL_WORD.findall(text)}
     preview = str(raw_output)[:100]
-    if len(words) == 1:
-        negated = _negated_level(text)
-        if negated is not None:
-            # "This is not HIGH." names one level and denies it.
-            raise ValueError(f"Negated severity token ({negated}) found in: {preview}")
-        return Severity(words.pop())
-    if words:
+    if len(words) > 1:
         # "not HIGH, it is LOW" names two levels; picking the first one would
         # record a confident rating the completion did not give.
         found = ", ".join(sorted(words))
         raise ValueError(f"Ambiguous severity tokens ({found}) found in: {preview}")
+    if words:
+        # "This is not HIGH." names one level inside a sentence. Whether the
+        # sentence affirms or denies it, it is not the answer shape asked for.
+        raise ValueError(
+            f"Severity level ({words.pop()}) not given as an exact answer in: {preview}"
+        )
     raise ValueError(f"No valid severity token (LOW, MEDIUM, HIGH) found in: {preview}")
 
 

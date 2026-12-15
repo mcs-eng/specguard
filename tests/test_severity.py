@@ -957,50 +957,181 @@ def test_vertex_endpoint_classifier_falls_back_on_an_ambiguous_completion() -> N
     ],
 )
 def test_parse_severity_token_refuses_a_negated_single_level(completion: str) -> None:
-    """A negator up to four words before the only level named is not a rating."""
-    with pytest.raises(ValueError, match="Negated severity token"):
+    """A completion that names one level inside a sentence is not a rating."""
+    with pytest.raises(ValueError, match="not given as an exact answer"):
         severity_module._parse_severity_token(completion)
 
 
 @pytest.mark.parametrize(
     "completion",
     [
-        # Lexical rule, fail closed: "not only X but Y" affirms X, but it is refused.
+        # Fail closed: "not only X but Y" affirms X, but it is not the answer shape.
         "not only HIGH but critical",
-        # A semicolon or comma does not end the sentence, so "no" still governs.
         "no issues; severity LOW",
         "No, HIGH",
     ],
 )
 def test_parse_severity_token_refusal_is_lexical_and_fails_closed(completion: str) -> None:
     """Pinned: these fall back to UNCLASSIFIED, never to a wrong level."""
-    with pytest.raises(ValueError, match="Negated severity token"):
+    with pytest.raises(ValueError, match="not given as an exact answer"):
         severity_module._parse_severity_token(completion)
 
 
 @pytest.mark.parametrize(
     ("completion", "expected"),
     [
-        ("Severity: HIGH. This is not a drill.", Severity.HIGH),
-        ("No issues. Severity LOW", Severity.LOW),
-        ("No issues!\nLOW", Severity.LOW),
-        ("Nothing about this is not serious in any way: HIGH", Severity.HIGH),
         ("high", Severity.HIGH),
-        ("Notable: HIGH", Severity.HIGH),
-        ("Known issue, rated low", Severity.LOW),
-        ("Non-compliant voltage rating: HIGH", Severity.HIGH),
-        ("Non-conforming termination, rated LOW", Severity.LOW),
+        ("HIGH.", Severity.HIGH),
+        ("Output:\n  Low\n", Severity.LOW),
+        ("Severity: LOW.", Severity.LOW),
+        ("severity:HIGH", Severity.HIGH),
+        ("MEDIUM, medium", Severity.MEDIUM),
         ('{"severity": "HIGH", "rationale": "not low"}', Severity.HIGH),
+        (
+            '```\n{"rationale": "Rated below the requirement.", "severity": "high"}\n```',
+            Severity.HIGH,
+        ),
     ],
 )
-def test_parse_severity_token_keeps_a_level_no_negator_governs(
-    completion: str, expected: Severity
-) -> None:
-    """A negator after the level, in an earlier sentence, or five words back does not apply.
-
-    ``non`` negates only the word right after it, so ``Non-compliant`` leaves a later level alone.
-    """
+def test_parse_severity_token_keeps_an_exact_answer(completion: str, expected: Severity) -> None:
+    """Each answer shape the parser accepts, with its fixed wrappers."""
     assert severity_module._parse_severity_token(completion) is expected
+
+
+@pytest.mark.parametrize(
+    "completion",
+    [
+        "Severity: HIGH. This is not a drill.",
+        "No issues. Severity LOW",
+        "No issues!\nLOW",
+        "Nothing about this is not serious in any way: HIGH",
+        "Notable: HIGH",
+        "Known issue, rated low",
+        "Non-compliant voltage rating: HIGH",
+        "Non-conforming termination, rated LOW",
+    ],
+)
+def test_parse_severity_token_does_not_read_a_level_out_of_a_sentence(completion: str) -> None:
+    """A sentence that affirms one level is still not the answer shape the prompt asks for.
+
+    These were rated by searching the text for a level and a negator near it.
+    No list of negators is complete, so the parser no longer searches: it
+    reads only an exact answer, and a sentence falls back to UNCLASSIFIED.
+    """
+    with pytest.raises(ValueError, match="not given as an exact answer"):
+        severity_module._parse_severity_token(completion)
+
+
+@pytest.mark.parametrize(
+    "completion",
+    [
+        "This is not even close to being HIGH.",
+        "This is not\nHIGH.",
+        "HIGH severity does not apply.",
+        "This is hardly HIGH.",
+        "This is not, e.g., HIGH.",
+        "It isn\u2018t HIGH.",
+        "It ain't HIGH.",
+        "not high",
+        "never medium",
+        "not at all low",
+        "Output:\nThis is hardly HIGH.",
+        "**HIGH** is not right here",
+    ],
+)
+def test_parse_severity_token_refuses_a_level_the_completion_denies(completion: str) -> None:
+    """A completion that denies its only level is never recorded as that level."""
+    with pytest.raises(ValueError, match="not given as an exact answer"):
+        severity_module._parse_severity_token(completion)
+
+
+@pytest.mark.parametrize("completion", ["isn't critical", "no longer severe"])
+def test_parse_severity_token_refuses_a_completion_with_no_level(completion: str) -> None:
+    with pytest.raises(ValueError, match="No valid severity token"):
+        severity_module._parse_severity_token(completion)
+
+
+@pytest.mark.parametrize(
+    "completion",
+    [
+        '{"severity": "LOW", "severity": "HIGH"}',
+        '{"severity": "\\u0048IGH"}',
+        '{"severity": "HIGH", "rationale": "severity is high"}',
+        '{"severity": "HIGH", "note": "x"}',
+        '{"severity": "HIGH"} but not really',
+        '{"severity": "HIGHER"}',
+        '{"severity": "HIGH", "rationale": 5}',
+    ],
+)
+def test_parse_severity_token_reads_only_an_exact_json_answer(completion: str) -> None:
+    """A JSON answer is one object with one literal severity level and nothing else.
+
+    A repeated key would let ``json.loads`` keep a different level than the
+    first one written; an escaped level or a second ``severity`` mention
+    could do the same.
+    """
+    with pytest.raises(ValueError):
+        severity_module._parse_severity_token(completion)
+
+
+def test_parse_severity_token_never_rates_text_naming_two_levels() -> None:
+    """Seeded property: a completion naming two different levels is never classified.
+
+    The answers are built from levels, negators, punctuation, JSON pieces,
+    and fences, always with two different levels, and some carry the fixed
+    ``Output:`` wrapper in front. The property is about the answer: text the
+    wrapper strips, such as an echoed prompt before the last ``Output:``, is
+    not read. The one place a second level may sit in an accepted answer is
+    the free-text ``rationale`` of a JSON answer, which this generator never
+    writes.
+    """
+    import random
+    import re
+
+    levels = ["HIGH", "high", "High", "MEDIUM", "medium", "LOW", "low", "Low"]
+    pieces = [
+        "not",
+        "no",
+        "is",
+        "rated",
+        "hardly",
+        "Severity",
+        "Severity:",
+        ":",
+        ".",
+        ",",
+        "...",
+        "\n",
+        "```",
+        "json",
+        "{",
+        "}",
+        '"severity":',
+        '"',
+        "'",
+        "**",
+        "-",
+        "e.g.,",
+    ]
+    rng = random.Random(20261215)
+    checked = 0
+    for _ in range(20000):
+        first, second = rng.sample(["high", "medium", "low"], 2)
+        words = [rng.choice(pieces) for _ in range(rng.randint(0, 6))]
+        for level in (first, second):
+            spelled = rng.choice([w for w in levels if w.lower() == level])
+            if rng.random() < 0.3:
+                spelled = f'"{spelled}"'
+            words.insert(rng.randint(0, len(words)), spelled)
+        answer = rng.choice(["", " ", "\n"]).join(words)
+        completion = rng.choice(["", "Output:\n", "Output: "]) + answer
+        named = {w.lower() for w in re.findall(r"\b(HIGH|MEDIUM|LOW)\b", answer, re.I)}
+        if len(named) < 2:
+            continue
+        checked += 1
+        with pytest.raises(ValueError):
+            severity_module._parse_severity_token(completion)
+    assert checked > 15000
 
 
 @pytest.mark.parametrize("completion", ["HIGH, not low", "not HIGH, it is LOW"])
@@ -1031,4 +1162,27 @@ def test_vertex_endpoint_classifier_falls_back_on_a_negated_completion() -> None
 
     assert result.severity is Severity.UNCLASSIFIED
     assert result.status == "fallback"
-    assert "Negated severity token (high)" in (result.reason or "")
+    assert "Severity level (high) not given as an exact answer" in (result.reason or "")
+
+
+def test_vertex_endpoint_classifier_falls_back_on_a_denied_level() -> None:
+    """``This is not even close to being HIGH.`` is UNCLASSIFIED, not HIGH."""
+    mock_session = MagicMock()
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "predictions": ["Output:\nThis is not even close to being HIGH."]
+    }
+    mock_session.post.return_value = mock_response
+
+    from specguard.severity import VertexEndpointSeverityClassifier
+
+    classifier = VertexEndpointSeverityClassifier(
+        endpoint_resource_name="mg-endpoint-123",
+        endpoint_dns="custom.vertexai.goog",
+        session=mock_session,
+    )
+    result = classifier.classify("Discrepancy", "Spec quote", "Cut quote")
+
+    assert result.severity is Severity.UNCLASSIFIED
+    assert result.status == "fallback"
