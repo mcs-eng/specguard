@@ -80,7 +80,7 @@ The scope of this construction is the SpecGuard application path. A separate pro
 1. **Extraction.** The gate extracts the text of the cited page with PyMuPDF (pinned version). It reads that page and no other page.
 2. **Normalization.** The gate normalizes the quote and the page text with the same steps, in this order:
    a. Unicode NFKC normalization.
-   b. Rejoin a word broken by a soft hyphen: where a soft hyphen (U+00AD) sits between two **letters**, remove it together with any whitespace that follows it. A soft hyphen next to a digit never joins, so `1<U+00AD>2` stays two tokens and does not become `12`.
+   b. Rejoin a word broken by a soft hyphen: where a soft hyphen (U+00AD) sits between two **letters**, remove it together with any whitespace that follows it. A soft hyphen next to a digit does not join in this step. Step c still removes it, so `1<U+00AD>2` on one line becomes `12`. If a line break follows the soft hyphen, step e leaves a space there, and `1<U+00AD>`, a line break and `2` stays two tokens.
    c. Remove every remaining soft hyphen, leaving the surrounding whitespace alone.
    d. Casefold.
    e. Collapse every run of whitespace to a single space.
@@ -280,7 +280,7 @@ Known-bad cases that reject:
 - An empty quote.
 - A quote whose leading digit rides on a longer number: `5 A` against `0.5 A`, `5 kPa` against `-5 kPa`, `5%` against `±5%`, `500 kcmil` against `12,500 kcmil`, `1 unit` against `AHU-1 unit`.
 - A quote whose edge is a decimal point or separator inside a longer number: `pressure is 5.` against `pressure is 5.5 psi`, `max load 15,` against `max load 15,000 lb`, `.5 psi` against `15.5 psi`.
-- A quote that merges digits across a soft hyphen: `NEMA 12` against a page whose `NEMA 1` is broken by a soft hyphen before a `2`.
+- A quote that merges digits across a soft hyphen: `NEMA 12` against a page whose `NEMA 1` is broken by a soft hyphen and a line break before a `2`. With no line break after the soft hyphen the page reads `NEMA 12` and the quote verifies.
 
 Known limitations, each pinned by a test so the limitation cannot quietly disappear:
 
