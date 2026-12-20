@@ -80,7 +80,7 @@ The scope of this construction is the SpecGuard application path. A separate pro
 1. **Extraction.** The gate extracts the text of the cited page with PyMuPDF (pinned version). It reads that page and no other page.
 2. **Normalization.** The gate normalizes the quote and the page text with the same steps, in this order:
    a. Unicode NFKC normalization.
-   b. Rejoin a word broken by a soft hyphen: where a soft hyphen (U+00AD) sits between two **letters**, remove it together with any whitespace that follows it. A soft hyphen next to a digit never joins, so `1<U+00AD>2` stays two tokens and does not become `12`.
+   b. Rejoin a word broken by a soft hyphen: where a soft hyphen (U+00AD) sits between two **letters**, remove it together with any whitespace that follows it. A soft hyphen next to a digit does not join in this step. Step c still removes it, so `1<U+00AD>2` on one line becomes `12`. If a line break follows the soft hyphen, step e leaves a space there, and `1<U+00AD>`, a line break and `2` stays two tokens.
    c. Remove every remaining soft hyphen, leaving the surrounding whitespace alone.
    d. Casefold.
    e. Collapse every run of whitespace to a single space.
@@ -98,6 +98,12 @@ The gate proves one narrow thing: the quoted characters appear on the page that 
   - Casefolding erases case-sensitive units. A page reading `15 mW` and a claim quoting `15 MW` normalize identically, a millionfold difference. Case-insensitive matching is required by the contract, so this is a known cost of it, not a defect.
   - NFKC folds superscripts and subscripts into plain digits. A page reading `10²` normalizes to `102`. Cut sheets use `mm²` often.
   - Whitespace collapse discards layout. Text from two columns, two table cells, or a header and a body can end up adjacent, so a quote can splice text that never appeared together on the page.
+- **The number-boundary rule in step 3 has measured gaps.** Each line below was measured on the gate's own `normalize` and boundary match at code revision `376e7f3`. No test pins these.
+  - Of the Unicode dash characters, only the hyphen-minus `-` and the minus sign `−`, with the forms NFKC folds to them, bind a number when written directly against one of its digits. The en dash, the em dash, the figure dash and the other dashes do not, so a quote can drop a minus sign, a range start or a range end written with one: `5 C` verifies against `Temp –5 C`, `5 in` against `Range 3–5 in`, and `Range 3` against `Range 3–5 in`. With the hyphen-minus in place of the en dash, all three are refused.
+  - The same holds for U+10D6E GARAY HYPHEN: `5 C` verifies against `Temp `, then U+10D6E, then `5 C`. Python 3.12 carries Unicode 15.0 tables, which list that code point as unassigned.
+  - A dash written directly before a leading decimal point does not bind, the hyphen-minus and `−` included, so a quote that starts at the point drops the sign: `.5 C` verifies against `Temp -.5 C` and against `Temp −.5 C`.
+  - A space ends a number for the gate, so a number broken by a stray space before or after its decimal point or thousands comma can be quoted from the half the separator does not touch: `5 C` verifies against `Temp . 5 C`, `500 lb` against `Load 12, 500 lb`, `Temp 0` against `Temp 0 .5 C`, and `Load 12` against `Load 12 ,500 lb`. Without the space all four are refused. A quote that starts or ends on the digits next to the separator is refused unless it also carries the point or comma: against `Load 12, 500 lb`, `Load 12` is refused and `Load 12,` verifies.
+  - A compound measurement is not one value for the gate, so a quote can take one part of it: `6 in` and `3 ft` each verify against `Height 3 ft 6 in`.
 - **It reads the text layer, not the visible page.** A PDF whose text layer disagrees with what a human sees, such as hidden text or an OCR layer over a scan, verifies against text the reader cannot see. A pure image scan carries no text and cannot verify anything. The gate is proven against generated text-based PDFs only. The integrity screen described below discloses one form of this disagreement before the model reads anything; the gate itself is unchanged and keeps reading the text layer.
 - **The schema does not enforce that the gate ran.** `Finding.verification_status` is an ordinary field. The schema keeps the status and the rejection reason consistent, but a caller can construct a `VERIFIED` finding without calling `verify_quote`. The Firestore persistence tool does not trust that field. It re-verifies both quotes against the two source PDFs and performs no write if either quote rejects.
 - SHA-256 in `DocumentRecord` is chain-of-custody metadata. It records which byte stream was read. It is not an accuracy mechanism and no part of the gate reads it.
@@ -274,7 +280,7 @@ Known-bad cases that reject:
 - An empty quote.
 - A quote whose leading digit rides on a longer number: `5 A` against `0.5 A`, `5 kPa` against `-5 kPa`, `5%` against `±5%`, `500 kcmil` against `12,500 kcmil`, `1 unit` against `AHU-1 unit`.
 - A quote whose edge is a decimal point or separator inside a longer number: `pressure is 5.` against `pressure is 5.5 psi`, `max load 15,` against `max load 15,000 lb`, `.5 psi` against `15.5 psi`.
-- A quote that merges digits across a soft hyphen: `NEMA 12` against a page whose `NEMA 1` is broken by a soft hyphen before a `2`.
+- A quote that merges digits across a soft hyphen: `NEMA 12` against a page whose `NEMA 1` is broken by a soft hyphen and a line break before a `2`. With no line break after the soft hyphen the page reads `NEMA 12` and the quote verifies.
 
 Known limitations, each pinned by a test so the limitation cannot quietly disappear:
 
