@@ -9,8 +9,9 @@ only and are never model-reachable.
 from __future__ import annotations
 
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -151,7 +152,7 @@ class AuditTools:
 
         The budget is checked before the role is, because the cap bounds calls
         rather than successful reads. Runtime-owned extraction goes through
-        :meth:`extract_pdf_text` and is never counted here: the runtime reads
+        :meth:`iter_document_pages` and is never counted here: the runtime reads
         what it needs to build a message, and that is not a model decision.
         """
         if self._model_page_reads >= self._page_budget:
@@ -230,8 +231,30 @@ class AuditTools:
         role, path = self._path_for_role(document_role)
         if role is None or path is None:
             return {"ok": False, "error_code": "unknown_document_role"}
+        return self._extract_page(role, page_number, partial(gate.extract_page_text, path))
+
+    def iter_document_pages(self, document_role: DocumentRole) -> Iterator[str]:
+        """Read a bound document once for the runtime's initial message."""
+        role, path = self._path_for_role(document_role)
+        if role is None or path is None:
+            raise ValueError("unknown_document_role")
+        with pymupdf.open(str(path)) as document:
+            read_page = partial(gate.extract_open_page_text, document)
+            for page_number in range(1, document.page_count + 1):
+                result = self._extract_page(role, page_number, read_page)
+                if not result["ok"]:
+                    label = role.value.replace("_", " ").upper()
+                    raise RuntimeError(
+                        f"{label} page {page_number} could not be extracted: {result['error_code']}"
+                    )
+                yield result["text"]
+
+    @staticmethod
+    def _extract_page(
+        role: DocumentRole, page_number: int, read_page: Callable[[int], str]
+    ) -> dict[str, Any]:
         try:
-            text = gate.extract_page_text(path, page_number)
+            text = read_page(page_number)
         except IndexError as error:
             return PdfTextResult(
                 ok=False,

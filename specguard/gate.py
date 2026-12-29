@@ -149,9 +149,14 @@ def extract_page_text(pdf_path: str | Path, page_number: int) -> str:
     Raises ``IndexError`` if the page number is outside the document.
     """
     with pymupdf.open(str(pdf_path)) as document:
-        if page_number < 1 or page_number > document.page_count:
-            raise IndexError(f"page {page_number} is outside a {document.page_count}-page document")
-        return document[page_number - 1].get_text()
+        return extract_open_page_text(document, page_number)
+
+
+def extract_open_page_text(document: pymupdf.Document, page_number: int) -> str:
+    """Read a one-based page number and leave the document open for its caller."""
+    if page_number < 1 or page_number > document.page_count:
+        raise IndexError(f"page {page_number} is outside a {document.page_count}-page document")
+    return document[page_number - 1].get_text()
 
 
 def verify_quote(quote: str, page_number: int, pdf_path: str | Path) -> VerificationResult:
