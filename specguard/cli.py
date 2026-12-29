@@ -410,11 +410,23 @@ def _reject_json_constant(value: str) -> Never:
     raise ValueError(f"{value} is not a valid JSON value")
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate fields before a later value can overwrite an earlier one."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate field {json.dumps(key)}")
+        result[key] = value
+    return result
+
+
 def _check_batch_line(text: str, line: int, pdf_root: Path | None, source: str) -> dict[str, Any]:
     """Validate one batch line and run the gate on it, or describe why not."""
     location = f"{_batch_source_label(source)}, line {line}"
     try:
-        record = json.loads(text, parse_constant=_reject_json_constant)
+        record = json.loads(
+            text, parse_constant=_reject_json_constant, object_pairs_hook=_unique_json_object
+        )
     except json.JSONDecodeError as exc:
         return _result(
             record_id=None,

@@ -771,9 +771,7 @@ class AuditRuntime:
         opens them through the read-only extraction tool.
         """
         index = self._build_specification_page_index()
-        submitted = self._extract_document(
-            self._cut_sheet_path, "SUBMITTED DOCUMENT", DocumentRole.SUBMITTED_DOCUMENT
-        )
+        submitted = self._extract_document("SUBMITTED DOCUMENT", DocumentRole.SUBMITTED_DOCUMENT)
         self._assert_documents_still_match_the_screen()
         return (
             "Audit the submitted document below against the governing specification. "
@@ -791,29 +789,24 @@ class AuditRuntime:
         model's page budget: choosing to build an index is not a model
         decision.
         """
-        page_count = gate.build_document_record(self._spec_path).page_count
-        lines = [
-            f"SPECIFICATION PAGE INDEX ({page_count} pages). Each line is the start of "
-            "one page, normalized. It is a navigation aid and never a source of quotes."
-        ]
-        for page_number in range(1, page_count + 1):
-            result = self._tools.extract_pdf_text(DocumentRole.SPECIFICATION.value, page_number)
-            if not result["ok"]:
-                raise RuntimeError(
-                    f"SPECIFICATION page {page_number} could not be extracted: "
-                    f"{result.get('error_code')}"
-                )
-            opening = gate.normalize(result["text"] or "")[:PAGE_INDEX_CHARACTERS]
+        lines = []
+        has_text = False
+        pages = self._tools.iter_document_pages(DocumentRole.SPECIFICATION)
+        for page_number, text in enumerate(pages, start=1):
+            opening = gate.normalize(text)[:PAGE_INDEX_CHARACTERS]
+            has_text = has_text or bool(opening)
             lines.append(f"page {page_number}: {opening}")
-        return "\n".join(lines)
+        if not has_text:
+            raise RuntimeError("SPECIFICATION has no extractable text")
+        header = (
+            f"SPECIFICATION PAGE INDEX ({len(lines)} pages). Each line is the start of "
+            "one page, normalized. It is a navigation aid and never a source of quotes."
+        )
+        return "\n".join([header, *lines])
 
     def _build_document_message(self) -> str:
-        specification = self._extract_document(
-            self._spec_path, "SPECIFICATION", DocumentRole.SPECIFICATION
-        )
-        submitted = self._extract_document(
-            self._cut_sheet_path, "SUBMITTED DOCUMENT", DocumentRole.SUBMITTED_DOCUMENT
-        )
+        specification = self._extract_document("SPECIFICATION", DocumentRole.SPECIFICATION)
+        submitted = self._extract_document("SUBMITTED DOCUMENT", DocumentRole.SUBMITTED_DOCUMENT)
         self._assert_documents_still_match_the_screen()
         return (
             "Audit the two extracted documents below. "
@@ -821,16 +814,14 @@ class AuditRuntime:
             f"{specification}\n\n{submitted}"
         )
 
-    def _extract_document(self, path: Path, label: str, role: DocumentRole) -> str:
-        page_count = gate.build_document_record(path).page_count
+    def _extract_document(self, label: str, role: DocumentRole) -> str:
         pages: list[str] = []
-        for page_number in range(1, page_count + 1):
-            result = self._tools.extract_pdf_text(role.value, page_number)
-            if not result["ok"]:
-                raise RuntimeError(
-                    f"{label} page {page_number} could not be extracted: {result.get('error_code')}"
-                )
-            pages.append(f"--- {label} PAGE {page_number} ---\n{result['text']}")
+        has_text = False
+        for page_number, text in enumerate(self._tools.iter_document_pages(role), start=1):
+            has_text = has_text or bool(gate.normalize(text))
+            pages.append(f"--- {label} PAGE {page_number} ---\n{text}")
+        if not has_text:
+            raise RuntimeError(f"{label} has no extractable text")
         return "\n".join(pages)
 
     def _verify_claim(self, claim: AuditClaim) -> list[dict[str, object]]:

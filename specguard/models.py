@@ -173,11 +173,11 @@ class AuditClaim(BaseModel):
     spec_quote: str = Field(
         min_length=1, description="Verbatim quote from the specification document."
     )
-    spec_page: int = Field(ge=1, description="One-based specification page number.")
+    spec_page: int = Field(strict=True, ge=1, description="One-based specification page number.")
     cut_sheet_quote: str = Field(
         min_length=1, description="Verbatim quote from the cut-sheet document."
     )
-    cut_sheet_page: int = Field(ge=1, description="One-based cut-sheet page number.")
+    cut_sheet_page: int = Field(strict=True, ge=1, description="One-based cut-sheet page number.")
 
 
 class AuditClaimBatch(BaseModel):
@@ -186,7 +186,6 @@ class AuditClaimBatch(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     claims: list[AuditClaim] = Field(
-        default_factory=list,
         description="Direct discrepancies supported by one quote from each document.",
     )
 

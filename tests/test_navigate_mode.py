@@ -678,7 +678,9 @@ def test_a_non_finite_page_number_is_recorded_as_none(page_number: float) -> Non
 
 
 def test_the_receipt_never_carries_the_quote_the_model_sent() -> None:
-    generator = _generator_over([*_check_events("call-1", 5, verified=True), FakeEvent(text="{}")])
+    generator = _generator_over(
+        [*_check_events("call-1", 5, verified=True), FakeEvent(text='{"claims": []}')]
+    )
 
     asyncio.run(generator.generate_claims("Audit this document."))
     recorded = generator.model_tool_calls()[0]
@@ -704,7 +706,7 @@ def test_a_checked_quote_is_identified_by_digest_not_by_its_text() -> None:
     generator = _generator_over(
         [
             *_check_events("call-1", 5, verified=False, quote="A quoted passage."),
-            FakeEvent(text="{}"),
+            FakeEvent(text='{"claims": []}'),
         ]
     )
 
@@ -724,7 +726,7 @@ def test_the_digest_ignores_spacing_the_gate_would_ignore() -> None:
 
 
 def test_a_page_read_records_no_quote_digest() -> None:
-    generator = _generator_over([*_read_events("call-1", 4), FakeEvent(text="{}")])
+    generator = _generator_over([*_read_events("call-1", 4), FakeEvent(text='{"claims": []}')])
 
     asyncio.run(generator.generate_claims("Audit this document."))
 
