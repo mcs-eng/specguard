@@ -12,7 +12,13 @@ from pathlib import Path
 
 import pytest
 
-from specguard.gate import build_document_record, extract_page_text, normalize, verify_quote
+from specguard.gate import (
+    build_document_record,
+    extract_page_text,
+    find_on_boundaries,
+    normalize,
+    verify_quote,
+)
 from specguard.models import RejectionReason
 from tests.fixtures_pdf import (
     FI_LIGATURE,
@@ -271,6 +277,66 @@ def test_a_number_binding_edge_outside_a_number_still_verifies(
     assert verify_quote(quote, 1, pdf).verified is True, quote
 
 
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("Rated 0.5 A", "A"),
+        ("Rated 0.5 A", "0.5 A"),
+        ("Rated 5. Then stop", "."),
+        ("Rated 5, 10 A", ","),
+        ("Rated '500 A' max", "500 A"),
+        ("Height 3' 6 in", "3"),
+        ("Load 1’500 A", "1’500 A"),
+        ("Temp .5 C", ".5 C"),
+        ("Temp −.5 C", "−.5 C"),
+        ("Temp –5 C", "–5 C"),
+        ("Range 3–5 in", "3–5 in"),
+        ("Options — 5 C", "5 C"),
+        ("İP65 housing", "İP65"),
+        ("İP65 housing", "housing"),
+    ],
+)
+def test_complete_tokens_and_ordinary_punctuation_still_match(page: str, quote: str) -> None:
+    assert find_on_boundaries(normalize(page), normalize(quote)) >= 0
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("1,500 A", ","),
+        ("1/2 in", "/"),
+        ("1'500 A", "'"),
+        ("Load 1'500 A", "500 A"),
+        ("Load 1’500 A", "Load 1"),
+        ("Load 1’500 A", "Load 1’"),
+        ("Load 1'500 A", "'500 A"),
+        ("١٬٥٠٠ A", "٥٠٠ A"),
+        ("١٫٥ A", "١"),
+        ("İP65 housing", "P65 housing"),
+        ("İP65 housing", "i"),
+        ("İP65 housing", "\u0307"),
+        ("Temp –5 C", "5 C"),
+        ("Range 3–5 in", "Range 3"),
+        ("Range 3‒5 in", "5 in"),
+        ("Temp —5 C", "5 C"),
+        ("Temp -.5 C", ".5 C"),
+        ("Temp −.5 C", ".5 C"),
+        ("Temp –,5 C", ",5 C"),
+        ("Temp −.5 C", "Temp −"),
+    ],
+)
+def test_partial_numeric_and_marked_tokens_are_refused(page: str, quote: str) -> None:
+    assert find_on_boundaries(normalize(page), normalize(quote)) == -1
+
+
+def test_decimal_point_alone_cannot_verify_either_rating(tmp_path: Path) -> None:
+    pdf = write_pdf(tmp_path / "ratings.pdf", [["Rated 0.5 A"], ["Rated 0.3 A"]])
+    for page in (1, 2):
+        assert not verify_quote(".", page, pdf).verified
+    page_text = normalize("Rated 0.5 A. Finally")
+    assert find_on_boundaries(page_text, ".") == page_text.rindex(".")
+
+
 def test_match_may_not_start_against_a_unicode_minus() -> None:
     """A Unicode minus must bind to the following numeric token too."""
     from specguard.gate import contains_on_boundaries
@@ -288,6 +354,11 @@ def test_whole_numbers_still_verify(tmp_path: Path) -> None:
     """The numeric boundary rule must not reject an honest whole-number quote."""
     pdf = write_pdf(tmp_path / "numbers.pdf", [["breaker rated 0.5 A minimum"]])
     assert verify_quote("0.5 A minimum", 1, pdf).verified is True
+
+
+def test_only_the_whitespace_after_a_soft_hyphen_separates_digits() -> None:
+    assert normalize("1" + SOFT_HYPHEN + "2") == "12"
+    assert normalize("1" + SOFT_HYPHEN + "\n2") == "1 2"
 
 
 def test_soft_hyphen_never_joins_digits(tmp_path: Path) -> None:

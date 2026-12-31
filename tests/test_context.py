@@ -132,3 +132,9 @@ def test_find_boundary_occurrence_returns_the_index_the_gate_accepts() -> None:
 def test_find_boundary_occurrence_returns_none_for_a_miss() -> None:
     assert context.find_boundary_occurrence(gate.normalize("0.5 A"), gate.normalize("5 A")) is None
     assert context.find_boundary_occurrence("alpha", "") is None
+
+
+def test_window_uses_the_occurrence_selected_by_the_gate(monkeypatch) -> None:
+    monkeypatch.setattr(gate, "find_on_boundaries", lambda page, quote: page.rfind(quote))
+    window = context.quote_window("First. Second.", ".")
+    assert window.before == "first. second"

@@ -9,10 +9,10 @@ VERIFICATION CONTRACT
    a. Unicode NFKC normalization.
    b. Rejoin a word broken by a soft hyphen: where a soft hyphen (U+00AD) sits
       between two letters, remove it together with any whitespace that follows
-      it. A soft hyphen next to a digit never joins, so ``1<U+00AD>2`` stays
-      two tokens and does not become ``12``.
+      it. Next to a digit, this step leaves the soft hyphen for step c.
    c. Remove every remaining soft hyphen, leaving the surrounding whitespace
-      alone.
+      alone. Thus ``1<U+00AD>2`` becomes ``12``, while a line break after
+      that soft hyphen leaves the digits separated as ``1 2`` after step e.
    d. Casefold.
    e. Collapse every run of whitespace to a single space.
    f. Strip leading and trailing whitespace.
@@ -24,8 +24,10 @@ VERIFICATION CONTRACT
    ride on the page text ``0.5 A``. An edge character that binds to a number,
    with a digit on the quote side and a digit on the page side, sits inside a
    number too, so a claim quoting ``pressure is 5.`` cannot ride on the page
-   text ``pressure is 5.5 psi``. There is no fuzzy matching, no edit
-   distance, and no cross-page search.
+   text ``pressure is 5.5 psi``. A separator between digits cannot verify
+   alone. Combining marks belong to the word, and signs bind to leading
+   decimals as well as digits. There is no fuzzy matching, no edit distance,
+   and no cross-page search.
 4. A miss is a rejection, always. Every rejection carries a machine-readable
    reason: ``page_out_of_range`` or ``quote_not_found_on_cited_page``.
 
@@ -51,10 +53,10 @@ SOFT_HYPHEN = "\u00ad"
 _SOFT_HYPHEN_WORD_JOIN = re.compile(r"(?<=[^\W\d_])" + SOFT_HYPHEN + r"\s*(?=[^\W\d_])")
 _WHITESPACE_RUN = re.compile(r"\s+")
 
-#: Characters that bind to a digit and so must not sit against a quote edge
-#: that is itself a digit. Without these, the page text ``0.5 A`` would satisfy
-#: a claim quoting ``5 A``, and ``-5 kPa`` would satisfy ``5 kPa``.
-_NUMBER_BINDING = frozenset(".,-+/±⁄−")
+_DECIMAL_SEPARATORS = frozenset(".,٫")
+_NUMBER_BINDING = _DECIMAL_SEPARATORS | frozenset("/⁄٬")
+# Apostrophes can also quote text or denote feet. Bind only between digits.
+_DIGIT_SEPARATORS = frozenset("'’_")
 
 
 class VerificationResult(BaseModel):
@@ -88,36 +90,51 @@ def normalize(text: str) -> str:
     return text.strip()
 
 
-def _cuts_a_token(edge: str, inner: str, neighbour: str) -> bool:
-    """True if ``neighbour`` continues the token that ``edge`` belongs to.
+def _word_character(char: str) -> bool:
+    # Casefold can introduce a combining mark, e.g. the dot in İ.
+    return char.isalnum() or unicodedata.category(char).startswith("M")
 
-    ``edge`` is the quote's first or last character, ``inner`` is the quote
-    character next to it (empty for a one-character quote), and ``neighbour``
-    is the page character just outside the match.
 
-    An alphanumeric edge may not sit against another alphanumeric character.
-    A digit edge additionally may not sit against a character that binds to a
-    number, so a quote of ``5 A`` cannot ride on the page text ``0.5 A``.
-    A number-binding edge with a digit on each side of it is inside a number,
-    so a quote ending ``5.`` cannot ride on the page text ``5.5 psi``, and a
-    quote starting ``.5`` cannot ride on ``15.5 psi``. A sentence-final
-    ``5.`` followed by a space still matches.
-    """
-    if edge.isalnum():
-        if neighbour.isalnum():
-            return True
-        return edge.isdigit() and neighbour in _NUMBER_BINDING
-    return edge in _NUMBER_BINDING and inner.isdigit() and neighbour.isdigit()
+def _is_sign(char: str) -> bool:
+    # Python 3.12's Unicode tables predate the Garay hyphen (U+10D6E).
+    return char in "+±−\U00010d6e" or unicodedata.category(char) == "Pd"
+
+
+def _cuts_a_token(page: str, cut: int, *, at_start: bool) -> bool:
+    """Check the page on both sides of a quote boundary, even for a lone separator."""
+    if cut == 0 or cut == len(page):
+        return False
+    left, right = page[cut - 1], page[cut]
+    if _word_character(left) and _word_character(right):
+        return True
+
+    # A sign can also precede a leading decimal point, as in −.5.
+    if _is_sign(left) and right in _DECIMAL_SEPARATORS and page[cut + 1 : cut + 2].isdigit():
+        return True
+
+    if left.isdigit():
+        separator = right
+        digit_edge = not at_start
+        between_digits = page[cut + 1 : cut + 2].isdigit()
+    elif right.isdigit():
+        separator = left
+        digit_edge = at_start
+        between_digits = cut > 1 and page[cut - 2].isdigit()
+    else:
+        return False
+
+    # A digit edge cannot drop an adjacent sign or decimal point. A punctuation
+    # edge may include a sentence stop or list comma, but cannot split 5.5.
+    if separator in _DIGIT_SEPARATORS:
+        return between_digits
+    return (digit_edge or between_digits) and (separator in _NUMBER_BINDING or _is_sign(separator))
 
 
 def _sits_on_token_boundaries(haystack: str, needle: str, start: int) -> bool:
     """True if the match at ``start`` does not cut a word or a number in half."""
-    end = start + len(needle)
-    if start > 0 and _cuts_a_token(needle[0], needle[1:2], haystack[start - 1]):
-        return False
-    if end < len(haystack) and _cuts_a_token(needle[-1], needle[-2:-1], haystack[end]):
-        return False
-    return True
+    return not _cuts_a_token(haystack, start, at_start=True) and not _cuts_a_token(
+        haystack, start + len(needle), at_start=False
+    )
 
 
 def find_on_boundaries(haystack: str, needle: str) -> int:
