@@ -45,21 +45,9 @@ class QuoteWindow(BaseModel):
 
 
 def find_boundary_occurrence(normalized_page: str, normalized_quote: str) -> int | None:
-    """Return the index of the occurrence the gate accepts, or ``None``.
-
-    Every occurrence is examined in page order, exactly as
-    :func:`specguard.gate.contains_on_boundaries` examines them. The boundary
-    test itself is the gate's own, so this function reports the gate's answer
-    rather than a second implementation of it.
-    """
-    if not normalized_quote:
-        return None
-    start = normalized_page.find(normalized_quote)
-    while start != -1:
-        if gate._sits_on_token_boundaries(normalized_page, normalized_quote, start):
-            return start
-        start = normalized_page.find(normalized_quote, start + 1)
-    return None
+    """Return the index of the occurrence the gate accepts, or ``None``."""
+    offset = gate.find_on_boundaries(normalized_page, normalized_quote)
+    return None if offset == -1 else offset
 
 
 def quote_window(page_text: str, quote: str, radius: int = DEFAULT_RADIUS) -> QuoteWindow:

@@ -9,23 +9,34 @@ VERIFICATION CONTRACT
    a. Unicode NFKC normalization.
    b. Rejoin a word broken by a soft hyphen: where a soft hyphen (U+00AD) sits
       between two letters, remove it together with any whitespace that follows
-      it. A soft hyphen next to a digit never joins, so ``1<U+00AD>2`` stays
-      two tokens and does not become ``12``.
+      it. Next to a digit, this step leaves the soft hyphen for step c.
    c. Remove every remaining soft hyphen, leaving the surrounding whitespace
-      alone.
+      alone. Thus ``1<U+00AD>2`` becomes ``12``, while a line break after
+      that soft hyphen leaves the digits separated as ``1 2`` after step e.
    d. Casefold.
    e. Collapse every run of whitespace to a single space.
    f. Strip leading and trailing whitespace.
 3. Match. The claim verifies only if the normalized quote is a contiguous
    substring of the normalized text of the cited page, and the substring sits
    on token boundaries: the match may not begin or end in the middle of a word
-   or a number. A digit at the edge of the quote may not sit against a
-   character that binds to a number either, so a claim quoting ``5 A`` cannot
-   ride on the page text ``0.5 A``. An edge character that binds to a number,
-   with a digit on the quote side and a digit on the page side, sits inside a
-   number too, so a claim quoting ``pressure is 5.`` cannot ride on the page
-   text ``pressure is 5.5 psi``. There is no fuzzy matching, no edit
-   distance, and no cross-page search.
+   or a number. In particular:
+   a. A digit at the edge of the quote may not touch ``.``, ``,``, ``/``,
+      ``+``, ``±``, a hyphen or a minus sign, so a claim quoting ``5 A``
+      cannot ride on the page text ``0.5 A``.
+   b. Any other dash belongs to the number only as a range (``3–5``,
+      ``$3–$5``, ``5%–10%``) or as a sign with a space, an opening bracket or
+      nothing before it (``–5 C``). In ``PART 1—GENERAL`` and
+      ``strength—4000 psi`` it is punctuation.
+   c. When the edge of the quote is not a digit, a point, comma or slash is a
+      separator only between two digits. ``pressure is 5.`` cannot ride on
+      ``pressure is 5.5 psi``, and ``ten days.`` does match ``ten days.2``.
+      The point of ``.5`` and the sign of ``−.5`` stay with the number.
+   d. An apostrophe or underscore is a separator only before a group of
+      exactly three digits (``1'500``), so ``3'`` can be quoted from ``3'6"``.
+   e. A quote may leave off a currency or percent sign, but not a minus sign
+      in front of the amount. Combining marks belong to the word.
+   There is no fuzzy matching, no edit distance,
+   and no cross-page search.
 4. A miss is a rejection, always. Every rejection carries a machine-readable
    reason: ``page_out_of_range`` or ``quote_not_found_on_cited_page``.
 
@@ -51,10 +62,22 @@ SOFT_HYPHEN = "\u00ad"
 _SOFT_HYPHEN_WORD_JOIN = re.compile(r"(?<=[^\W\d_])" + SOFT_HYPHEN + r"\s*(?=[^\W\d_])")
 _WHITESPACE_RUN = re.compile(r"\s+")
 
-#: Characters that bind to a digit and so must not sit against a quote edge
-#: that is itself a digit. Without these, the page text ``0.5 A`` would satisfy
-#: a claim quoting ``5 A``, and ``-5 kPa`` would satisfy ``5 kPa``.
+#: A digit at the edge of a quote may not touch one of these, whatever lies beyond it.
 _NUMBER_BINDING = frozenset(".,-+/±⁄−")
+_DECIMAL_SEPARATORS = frozenset(".,٫")
+#: These join two digits into one number.
+_DIGIT_JOINERS = _DECIMAL_SEPARATORS | frozenset("/⁄٬")
+#: These join digits only as a thousands mark (1'500). An apostrophe also denotes feet (3'6").
+_GROUP_MARKS = frozenset("'’_")
+_PERCENT_SIGNS = frozenset("%‰‱٪")
+#: Always a sign when it leads a number. Any other dash can also be punctuation.
+_PLAIN_SIGNS = frozenset("+±-−")
+_EM_DASHES = frozenset("—―")
+_OPENERS = frozenset("([{<>=≤≥≈~/")
+_QUOTE_MARKS = frozenset("\"'“‘")
+_THOUSANDS_GROUP = re.compile(r"\d{3}(?!\d)")
+_NUMBER = re.compile(r"[.,٫]?\d(?:[\d.,٫٬]*\d)?")
+_PRICE_BEFORE = re.compile(r"([^\w\s])\d(?:[\d.,٫٬]*\d)?$")
 
 
 class VerificationResult(BaseModel):
@@ -88,36 +111,98 @@ def normalize(text: str) -> str:
     return text.strip()
 
 
-def _cuts_a_token(edge: str, inner: str, neighbour: str) -> bool:
-    """True if ``neighbour`` continues the token that ``edge`` belongs to.
+def _word_character(char: str) -> bool:
+    # Casefold can introduce a combining mark, e.g. the dot in İ.
+    return char.isalnum() or unicodedata.category(char).startswith("M")
 
-    ``edge`` is the quote's first or last character, ``inner`` is the quote
-    character next to it (empty for a one-character quote), and ``neighbour``
-    is the page character just outside the match.
 
-    An alphanumeric edge may not sit against another alphanumeric character.
-    A digit edge additionally may not sit against a character that binds to a
-    number, so a quote of ``5 A`` cannot ride on the page text ``0.5 A``.
-    A number-binding edge with a digit on each side of it is inside a number,
-    so a quote ending ``5.`` cannot ride on the page text ``5.5 psi``, and a
-    quote starting ``.5`` cannot ride on ``15.5 psi``. A sentence-final
-    ``5.`` followed by a space still matches.
-    """
-    if edge.isalnum():
-        if neighbour.isalnum():
+def _is_sign(char: str) -> bool:
+    # Python 3.12's Unicode tables predate the Garay hyphen (U+10D6E).
+    return char in "+±−\U00010d6e" or unicodedata.category(char) == "Pd"
+
+
+def _is_currency(char: str) -> bool:
+    return unicodedata.category(char) == "Sc"
+
+
+def _leads(page: str, at: int) -> bool:
+    """True if nothing before ``at`` makes the sign or point there punctuation or a range."""
+    before, earlier = page[at - 1 : at], page[max(0, at - 2) : max(0, at - 1)]
+    if not before or before.isspace() or before in _OPENERS:
+        return True
+    if _is_currency(before):
+        return not earlier.isdigit()
+    return before in _QUOTE_MARKS and (not earlier or earlier.isspace() or earlier in _OPENERS)
+
+
+def _is_range(page: str, at: int) -> bool:
+    """True if the sign or dash at ``at`` joins two numbers, as in 3–5, $3–$5 and 5%–10%."""
+    before, after = page[at - 1], page[at + 1]
+    if before.isdigit() and _NUMBER.match(page, at + 1):
+        return True
+    if page[at] in "+±" or page[at] in _EM_DASHES:
+        return False
+    if before in _PERCENT_SIGNS or _is_currency(before):
+        far = _NUMBER.match(page, at + 1)
+        if far is None or not page[max(0, at - 2)].isdigit():
+            return False
+        return page[far.end() : far.end() + 1] == before
+    if before.isdigit() and _is_currency(after) and _NUMBER.match(page, at + 2):
+        near = _PRICE_BEFORE.search(page, max(0, at - 32), at)
+        return near is not None and near[1] == after
+    return False
+
+
+def _joins_a_number(page: str, at: int) -> bool:
+    """True if the character at ``at`` has a part of one number, or of one range, on each side."""
+    if at <= 0 or at >= len(page) - 1:
+        return False
+    char, before, after = page[at], page[at - 1], page[at + 1]
+    if char in _DIGIT_JOINERS:
+        return before.isdigit() and after.isdigit()
+    if char in _GROUP_MARKS:
+        return before.isdigit() and _THOUSANDS_GROUP.match(page, at + 1) is not None
+    return _is_sign(char) and _is_range(page, at)
+
+
+def _cuts_a_token(page: str, cut: int, *, at_start: bool) -> bool:
+    """True if a quote edge at ``cut`` splits a word or a number on the page."""
+    if cut == 0 or cut == len(page):
+        return False
+    left, right = page[cut - 1], page[cut]
+    if _word_character(left) and _word_character(right):
+        return True
+    edge, neighbour = (right, left) if at_start else (left, right)
+    if edge.isdigit() and neighbour in _NUMBER_BINDING:
+        return True
+    if _joins_a_number(page, cut) or _joins_a_number(page, cut - 1):
+        return True
+    # Dropping the unit sign of 5%–10% does not turn the range into a 5.
+    unit_follows = right in _PERCENT_SIGNS or _is_currency(right)
+    if left.isdigit() and unit_follows and _joins_a_number(page, cut + 1):
+        return True
+    after_point = left in _DECIMAL_SEPARATORS and right.isdigit()
+    if after_point and (_leads(page, cut - 1) or _is_sign(page[cut - 2])):
+        return True  # the quote splits .5 after its point
+
+    # A quote may drop a currency symbol, but not the sign or range dash in front of it.
+    sign = cut - 1
+    if _is_currency(left) and cut > 1:
+        sign = cut - 2
+        if _joins_a_number(page, sign):
             return True
-        return edge.isdigit() and neighbour in _NUMBER_BINDING
-    return edge in _NUMBER_BINDING and inner.isdigit() and neighbour.isdigit()
+    if _is_sign(page[sign]) and _leads(page, sign):
+        number = cut + 1 if _is_currency(right) else cut
+        # A quote that ends on a dash still shows it, and the dash may be punctuation.
+        return (at_start or page[sign] in _PLAIN_SIGNS) and _NUMBER.match(page, number) is not None
+    return False
 
 
 def _sits_on_token_boundaries(haystack: str, needle: str, start: int) -> bool:
     """True if the match at ``start`` does not cut a word or a number in half."""
-    end = start + len(needle)
-    if start > 0 and _cuts_a_token(needle[0], needle[1:2], haystack[start - 1]):
-        return False
-    if end < len(haystack) and _cuts_a_token(needle[-1], needle[-2:-1], haystack[end]):
-        return False
-    return True
+    return not _cuts_a_token(haystack, start, at_start=True) and not _cuts_a_token(
+        haystack, start + len(needle), at_start=False
+    )
 
 
 def find_on_boundaries(haystack: str, needle: str) -> int:
